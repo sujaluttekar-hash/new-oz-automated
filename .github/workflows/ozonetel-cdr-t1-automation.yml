@@ -8,10 +8,6 @@ on:
     - cron: "0 5 * * *"
     - cron: "30 5 * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/ozonetel-cdr-t1-automation.yml"
 
 permissions:
   contents: read
@@ -22,8 +18,6 @@ concurrency:
 
 jobs:
   pull-and-upload:
-    # One-time kickoff push is used to run the workflow immediately; later workflow edits won't run it.
-    if: github.event_name != 'push' || contains(github.event.head_commit.message, 'Run Ozonetel CDR now')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
