@@ -165,7 +165,7 @@ def main():
         call_date_key = call_date.isoformat() if call_date else row[date_idx]
         call_id = clean_cell(row[0])
         if call_id:
-            return ("CALL_ID", call_id)
+            return ("CALL_ID", call_date_key, call_id)
         # Legacy records without Call ID: use stable fields, excluding mutable fields.
         phone = phone_key(row[4]) or phone_key(row[3])  # Caller_E164, fallback Caller No
         return (
