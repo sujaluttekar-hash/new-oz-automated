@@ -2,12 +2,14 @@
 import csv
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import gspread
 from google.oauth2.service_account import Credentials
+
+from common import catchup_days_from_env, parse_date, today_ist, with_retry
 
 CSV_PATH = Path(__file__).with_name("ozonetel_cdr.csv")
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -31,16 +33,6 @@ def get_or_create_worksheet(spreadsheet, title, rows=1000, cols=20):
         return spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
         return spreadsheet.add_worksheet(title=title, rows=rows, cols=cols)
-
-
-def parse_date(value):
-    value = (value or "").strip().lstrip("'")
-    for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%b-%Y"):
-        try:
-            return datetime.strptime(value[:10], fmt).date()
-        except ValueError:
-            pass
-    return None
 
 
 def main():
@@ -68,21 +60,23 @@ def main():
     if invalid_dates:
         raise SystemExit(f"Upload stopped: found an unparseable Call Date: {invalid_dates[0]!r}")
 
-    # Strict T-1 guard using the India-local date.
-    local_today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    from datetime import timedelta
-    yesterday = local_today - timedelta(days=1)
-    if start_date != yesterday or end_date != yesterday:
+    # Date guard (India time): the range must end at T-1, may reach back at most
+    # CATCHUP_DAYS earlier (to heal missed days), and can never include today,
+    # because today's call log is still incomplete.
+    yesterday = today_ist() - timedelta(days=1)
+    catchup_days = catchup_days_from_env(os.environ.get("CATCHUP_DAYS", ""))
+    earliest_allowed = yesterday - timedelta(days=catchup_days)
+    if end_date != yesterday or start_date < earliest_allowed:
         raise SystemExit(
-            f"Upload stopped: this workflow must upload T-1 only ({yesterday:%d-%m-%Y}); "
-            f"requested range was {start_date:%d-%m-%Y} to {end_date:%d-%m-%Y}."
+            f"Upload stopped: allowed range is {earliest_allowed:%d-%m-%Y} to {yesterday:%d-%m-%Y} "
+            f"(must end at T-1); requested {start_date:%d-%m-%Y} to {end_date:%d-%m-%Y}."
         )
     incoming_dates = [parse_date(r[date_idx]) for r in incoming]
-    if any(d != yesterday for d in incoming_dates):
-        bad = next(d for d in incoming_dates if d != yesterday)
+    out_of_range = [d for d in incoming_dates if not (start_date <= d <= end_date)]
+    if out_of_range:
         raise SystemExit(
-            f"Upload stopped: CSV contains Call Date {bad:%d-%m-%Y}; only T-1 "
-            f"({yesterday:%d-%m-%Y}) is allowed."
+            f"Upload stopped: CSV contains Call Date {out_of_range[0]:%d-%m-%Y}, outside the "
+            f"requested {start_date:%d-%m-%Y} to {end_date:%d-%m-%Y} (today and future dates are never allowed)."
         )
 
     credentials_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
@@ -96,12 +90,12 @@ def main():
         raise SystemExit("Upload stopped: GOOGLE_SERVICE_ACCOUNT_JSON must contain valid service-account JSON.")
 
     credentials = Credentials.from_service_account_info(service_account_info, scopes=SCOPES)
-    spreadsheet = gspread.authorize(credentials).open_by_key(sheet_id)
-    worksheet = get_or_create_worksheet(
+    spreadsheet = with_retry(lambda: gspread.authorize(credentials).open_by_key(sheet_id), "open spreadsheet")
+    worksheet = with_retry(lambda: get_or_create_worksheet(
         spreadsheet, worksheet_name, rows=max(len(incoming) + 1000, 1000), cols=len(EXPECTED_HEADERS)
-    )
+    ), "open data tab")
 
-    old_values = worksheet.get_all_values()
+    old_values = with_retry(worksheet.get_all_values, "read existing rows")
     if old_values:
         old_headers = [str(h).strip() for h in old_values[0]]
         old_data = [r for r in old_values[1:] if any(str(cell).strip() for cell in r)]
@@ -189,17 +183,44 @@ def main():
             seen_call_keys.add(key)
 
     if new_rows:
-        worksheet.append_rows(new_rows, value_input_option="USER_ENTERED", table_range="A1")
+        # append_rows is a single API call, so a retry after a transient failure cannot
+        # double-write unless the first attempt actually landed; the read-back below and
+        # Call Date + Call ID de-duplication on the next run keep that case safe.
+        with_retry(lambda: worksheet.append_rows(new_rows, value_input_option="USER_ENTERED", table_range="A1"),
+                   "append rows")
+
+    # Read back and prove every pulled call (Call Date + Call ID, the same identity the
+    # de-duplication uses) is now in the sheet. A "success" that did not actually land
+    # the rows must fail the run.
+    def pair(call_id, call_date):
+        parsed = parse_date(call_date)
+        return (parsed.isoformat() if parsed else str(call_date).strip(), clean_cell(call_id))
+
+    incoming_pairs = {pair(r[0], r[date_idx]) for r in incoming if clean_cell(r[0])}
+    id_col = with_retry(lambda: worksheet.col_values(1), "verify write (Call ID)")
+    date_col = with_retry(lambda: worksheet.col_values(date_idx + 1), "verify write (Call Date)")
+    sheet_pairs = {pair(cid, date_col[i] if i < len(date_col) else "")
+                   for i, cid in enumerate(id_col) if i > 0 and clean_cell(cid)}
+    missing_pairs = incoming_pairs - sheet_pairs
+    if missing_pairs:
+        example_date, example_id = sorted(missing_pairs)[0]
+        raise SystemExit(
+            f"Upload verification FAILED: {len(missing_pairs)} of {len(incoming_pairs)} pulled calls "
+            f"are not in '{worksheet_name}' after the write (e.g. Call ID {example_id} on {example_date})."
+        )
+    print(f"Verified: all {len(incoming_pairs)} pulled calls are present in '{worksheet_name}'.", flush=True)
 
     rows_added = len(new_rows)
     rows_refreshed = 0
     historical_rows_count = len(old_rows)
     total_rows = len(old_rows) + rows_added
 
-    log_ws = get_or_create_worksheet(spreadsheet, LOG_WORKSHEET_NAME, rows=1000, cols=len(LOG_HEADERS))
-    current_headers = log_ws.row_values(1)
+    log_ws = with_retry(lambda: get_or_create_worksheet(
+        spreadsheet, LOG_WORKSHEET_NAME, rows=1000, cols=len(LOG_HEADERS)), "open logs tab")
+    current_headers = with_retry(lambda: log_ws.row_values(1), "read logs header")
     if current_headers != LOG_HEADERS:
-        log_ws.update(range_name="A1", values=[LOG_HEADERS], value_input_option="RAW")
+        with_retry(lambda: log_ws.update(range_name="A1", values=[LOG_HEADERS], value_input_option="RAW"),
+                   "write logs header")
 
     timestamp = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %I:%M:%S %p")
     log_row = [
@@ -208,7 +229,7 @@ def main():
         worksheet_name, os.environ.get("GITHUB_EVENT_NAME", "manual/local"),
         os.environ.get("GITHUB_RUN_NUMBER", ""), os.environ.get("GITHUB_RUN_ID", ""),
     ]
-    log_ws.append_row(log_row, value_input_option="USER_ENTERED")
+    with_retry(lambda: log_ws.append_row(log_row, value_input_option="USER_ENTERED"), "write log row")
     print(
         f"Append successful: {rows_added} new rows appended; no existing rows changed; "
         f"{total_rows} total data rows; {len(EXPECTED_HEADERS)} columns. "

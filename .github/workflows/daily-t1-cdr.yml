@@ -1,103 +1,22 @@
 name: Ozonetel CDR - T-1 Daily
+run-name: Ozonetel CDR T-1 (manual shortcut) - ${{ github.run_number }}
 
+# Manual shortcut only. It has no schedule on purpose: the schedule lives in
+# ozonetel-cdr-t1-automation.yml, and this just runs that same workflow on demand.
 on:
   workflow_dispatch:
+    inputs:
+      catchup_days:
+        description: "How many days before T-1 to check for gaps and backfill (0 = strict T-1 only, max 13)"
+        required: false
+        default: "5"
 
 permissions:
   contents: read
 
-concurrency:
-  group: ozonetel-cdr-t1
-  cancel-in-progress: false
-
 jobs:
-  pull-and-upload:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      TZ: Asia/Kolkata
-      OZONETEL_HOST: ${{ vars.OZONETEL_HOST || 'in1-ccaas-api.ozonetel.com' }}
-      OZONETEL_API_KEY: ${{ secrets.OZONETEL_API_KEY }}
-      OZONETEL_USER_NAME: ${{ secrets.OZONETEL_USER_NAME }}
-      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-      GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-      GOOGLE_WORKSHEET_NAME: "ozontel dump"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: python -m pip install --upgrade pip gspread google-auth
-
-      - name: Verify Ozonetel DNS (public DNS fallback)
-        shell: bash
-        run: |
-          python - <<'PY'
-          import json, os, socket, subprocess, urllib.parse, urllib.request
-
-          host = os.environ.get("OZONETEL_HOST", "in1-ccaas-api.ozonetel.com")
-          host = host.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
-          try:
-              socket.getaddrinfo(host, 443)
-              print(f"DNS OK: {host}")
-          except OSError as exc:
-              print(f"Runner DNS lookup failed for {host}: {exc}")
-              url = "https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode(
-                  {"name": host, "type": "A"}
-              )
-              request = urllib.request.Request(url, headers={"accept": "application/dns-json"})
-              with urllib.request.urlopen(request, timeout=20) as response:
-                  payload = json.loads(response.read().decode("utf-8"))
-              ips = [
-                  item["data"] for item in payload.get("Answer", [])
-                  if item.get("type") == 1 and item.get("data")
-              ]
-              if not ips:
-                  raise SystemExit(f"Public DNS could not resolve {host}; stopping.")
-              entries = "".join(f"{ip} {host}\n" for ip in ips)
-              subprocess.run(
-                  ["sudo", "tee", "-a", "/etc/hosts"],
-                  input=entries, text=True, check=True, stdout=subprocess.DEVNULL
-              )
-              socket.getaddrinfo(host, 443)
-              print(f"DNS fallback OK: {host} -> {', '.join(ips)}")
-          PY
-
-      - name: Configure Ozonetel API
-        shell: bash
-        run: |
-          python - <<'PY'
-          import configparser, os
-          cfg = configparser.ConfigParser()
-          cfg["ozonetel"] = {
-              "host": os.environ["OZONETEL_HOST"],
-              "api_key": os.environ["OZONETEL_API_KEY"],
-              "user_name": os.environ["OZONETEL_USER_NAME"],
-          }
-          with open("config.ini", "w") as f:
-              cfg.write(f)
-          PY
-
-      - name: Calculate yesterday in India
-        id: dates
-        shell: bash
-        run: |
-          YESTERDAY="$(TZ=Asia/Kolkata date -d 'yesterday' +'%d-%m-%Y')"
-          echo "yesterday=$YESTERDAY" >> "$GITHUB_OUTPUT"
-          echo "T-1 CDR date: $YESTERDAY"
-
-      - name: Pull only T-1 CDR
-        run: |
-          rm -f ozonetel_cdr.csv
-          python -u ozonetel_cdr_pull.py --date "${{ steps.dates.outputs.yesterday }}"
-
-      - name: Upload only T-1 to Google Sheets
-        env:
-          CDR_FROM_DATE: ${{ steps.dates.outputs.yesterday }}
-          CDR_TO_DATE: ${{ steps.dates.outputs.yesterday }}
-        run: python -u upload_to_google_sheets.py
+  run:
+    uses: ./.github/workflows/ozonetel-cdr-t1-automation.yml
+    with:
+      catchup_days: ${{ inputs.catchup_days }}
+    secrets: inherit
