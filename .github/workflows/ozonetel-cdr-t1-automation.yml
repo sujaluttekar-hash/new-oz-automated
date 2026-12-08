@@ -1,25 +1,48 @@
 name: Ozonetel CDR - T-1 Automation
 run-name: Ozonetel CDR T-1 - ${{ github.event_name }} - ${{ github.run_number }}
 
+# THE ONE WORKFLOW THAT RUNS ON A SCHEDULE. "Ozonetel CDR - T-1 Daily" is only a manual
+# shortcut that calls this one. Every run is idempotent: rows are de-duplicated by
+# Call Date + Call ID, so extra runs (backups, manual re-runs, the Apps Script
+# starter) are safe.
+#
+# WHY THESE TIMES: GitHub's scheduler is best-effort. Run history shows slots starting
+# 6 to 12 HOURS late and some never starting (November's "10 PM IST" slot only worked
+# because a 6-8 h delay pushed it into the early morning). T-1 must be calculated AFTER
+# midnight IST, so the slots sit just after midnight IST, spread out, to give GitHub
+# several chances to land one before the 10:30 AM IST deadline.
+# GitHub CANNOT guarantee that deadline. For that, install scheduler/trigger_github_workflow.gs,
+# which starts this workflow directly (no scheduler queue) at ~06:00 and ~08:30 IST.
 on:
   schedule:
-    # Primary 9:00 AM IST; safety retries at 9:30 AM and 10:00 AM IST, ahead of the 10:30 AM deadline.
-    - cron: "0 4 * * *"
-    - cron: "30 4 * * *"
-    - cron: "0 5 * * *"
+    - cron: "37 18 * * *"   # 00:07 IST
+    - cron: "7 21 * * *"    # 02:37 IST
+    - cron: "37 23 * * *"   # 05:07 IST
+    - cron: "7 2 * * *"     # 07:37 IST
   workflow_dispatch:
+    inputs:
+      catchup_days:
+        description: "How many days before T-1 to check for gaps and backfill (0 = strict T-1 only, max 13)"
+        required: false
+        default: "5"
+  workflow_call:
+    inputs:
+      catchup_days:
+        required: false
+        type: string
+        default: "5"
 
 permissions:
   contents: read
 
-concurrency:
-  group: ozonetel-cdr-t1-automation
-  cancel-in-progress: false
-
 jobs:
   pull-and-upload:
+    # Single shared group: two runs must never write to the sheet at the same time.
+    concurrency:
+      group: ozonetel-cdr-t1-automation
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       TZ: Asia/Kolkata
       OZONETEL_HOST: ${{ vars.OZONETEL_HOST || 'in1-ccaas-api.ozonetel.com' }}
@@ -28,6 +51,7 @@ jobs:
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
       GOOGLE_WORKSHEET_NAME: "ozontel dump"
+      CATCHUP_DAYS: ${{ inputs.catchup_days || '5' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,44 +62,29 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip gspread google-auth
+        run: python -m pip install --upgrade pip -r requirements.txt
 
-      - name: Verify Ozonetel DNS (public DNS fallback)
+      - name: Check required secrets
         shell: bash
         run: |
-          python - <<'PY'
-          import json, os, socket, subprocess, urllib.parse, urllib.request
-          host = os.environ["OZONETEL_HOST"].replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
-          try:
-              socket.getaddrinfo(host, 443)
-              print(f"DNS OK: {host}", flush=True)
-          except OSError as exc:
-              print(f"System DNS failed: {exc}; using Cloudflare DNS-over-HTTPS", flush=True)
-              query = urllib.parse.urlencode({"name": host, "type": "A"})
-              req = urllib.request.Request(
-                  "https://cloudflare-dns.com/dns-query?" + query,
-                  headers={"accept": "application/dns-json", "user-agent": "GitHubActions-Ozonetel-CDR"}
-              )
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  payload = json.loads(response.read().decode("utf-8"))
-              ips = sorted({a["data"] for a in payload.get("Answer", []) if a.get("type") == 1})
-              if not ips:
-                  raise SystemExit(f"Public DNS could not resolve {host}: {payload}")
-              entries = "".join(f"{ip} {host}\n" for ip in ips)
-              subprocess.run(["sudo", "tee", "-a", "/etc/hosts"], input=entries, text=True, check=True, stdout=subprocess.DEVNULL)
-              socket.getaddrinfo(host, 443)
-              print(f"DNS fallback OK: {host} -> {', '.join(ips)}", flush=True)
-          PY
+          missing=""
+          for v in OZONETEL_API_KEY OZONETEL_USER_NAME GOOGLE_SERVICE_ACCOUNT_JSON GOOGLE_SHEET_ID; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing GitHub Actions secrets:$missing"
+            exit 1
+          fi
+          echo "All required secrets are present."
 
-      - name: Validate credentials and create Ozonetel config
+      - name: Verify Ozonetel DNS (retries, then public DNS fallback)
+        run: python -u scripts/ensure_dns.py
+
+      - name: Create Ozonetel config
         shell: bash
         run: |
           python - <<'PY'
           import configparser, os
-          required = ("OZONETEL_API_KEY", "OZONETEL_USER_NAME")
-          missing = [key for key in required if not os.environ.get(key)]
-          if missing:
-              raise SystemExit("Missing GitHub Actions secrets: " + ", ".join(missing))
           cfg = configparser.ConfigParser()
           cfg["ozonetel"] = {
               "host": os.environ["OZONETEL_HOST"],
@@ -87,30 +96,16 @@ jobs:
               cfg.write(f)
           PY
 
-      - name: Calculate yesterday in India time (T-1 only)
+      - name: Plan dates (T-1, plus any recent day missing from the sheet)
         id: dates
-        run: |
-          python - <<'PY'
-          from datetime import datetime, timedelta
-          from zoneinfo import ZoneInfo
-          import os
-          yesterday = datetime.now(ZoneInfo("Asia/Kolkata")).date() - timedelta(days=1)
-          value = yesterday.strftime("%d-%m-%Y")
-          print(f"Pulling T-1 CDR date: {value}", flush=True)
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"CDR_DATE={value}\n")
-              f.write(f"CDR_FROM_DATE={value}\n")
-              f.write(f"CDR_TO_DATE={value}\n")
-          PY
+        run: python -u plan_dates.py
 
-      - name: Pull yesterday's CDRs only
-        env:
-          CDR_DATE: ${{ steps.dates.outputs.CDR_DATE }}
+      - name: Pull CDR for the planned day(s)
         run: |
           rm -f ozonetel_cdr.csv
-          python -u ozonetel_cdr_pull.py --date "$CDR_DATE"
+          python -u ozonetel_cdr_pull.py --from "${{ steps.dates.outputs.CDR_FROM_DATE }}" --to "${{ steps.dates.outputs.CDR_TO_DATE }}"
 
-      - name: Append T-1 calls to Google Sheets
+      - name: Append to Google Sheets and verify
         env:
           CDR_FROM_DATE: ${{ steps.dates.outputs.CDR_FROM_DATE }}
           CDR_TO_DATE: ${{ steps.dates.outputs.CDR_TO_DATE }}

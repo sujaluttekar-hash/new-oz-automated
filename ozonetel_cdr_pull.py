@@ -39,7 +39,7 @@ Usage:
   python ozonetel_cdr_pull.py --days 14            -> today + previous 13 days (slow: ~7 min)
   python ozonetel_cdr_pull.py --from 01-10-2026 --to 06-10-2026
 """
-import argparse, configparser, csv, json, os, re, sys, time
+import argparse, configparser, csv, http.client, json, os, re, sys, time
 import urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -49,6 +49,9 @@ OUTPUT_FILE = "ozonetel_cdr.csv"
 PACE_SECONDS = 31          # 2 requests/minute limit
 MAX_DAYS_BACK = 14         # 15 calendar days including today
 CAMPAIGN_FILE = "campaigns.txt"   # one campaign per line; blank file = keep all
+RETRYABLE_HTTP = {408, 500, 502, 503, 504}   # transient server-side errors
+EMPTY_DAY_RETRIES = 2      # an empty answer for a past day is usually a hiccup: re-ask
+EMPTY_DAY_WAIT = 45        # seconds between re-asks (stays under 2 requests/minute)
 
 # Output columns in the EXACT order of the manual export, mapped to API fields.
 # Confirmed against a real manual dump + a real API sample.
@@ -143,14 +146,22 @@ def fetch_day(host, key, user, day):
             if e.code == 429 and attempt < 5:
                 step(f"rate limited — waiting {PACE_SECONDS}s and retrying")
                 time.sleep(PACE_SECONDS); continue
+            if e.code in RETRYABLE_HTTP and attempt < 5:
+                wait = min(15 * (2 ** attempt), 90)
+                step(f"Ozonetel returned HTTP {e.code} for {day:%d-%m-%Y}; retry {attempt + 2}/6 in {wait}s")
+                time.sleep(wait); continue
             fail(f"API error {e.code} for {day:%d-%m-%Y}: {txt}")
-        except urllib.error.URLError as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException, json.JSONDecodeError) as e:
+            # URLError covers DNS failures; the others cover read timeouts, resets,
+            # truncated bodies and non-JSON error pages.
             if attempt < 5:
                 wait = min(15 * (2 ** attempt), 90)
-                step(f"DNS/network connection failed for {host} ({e}); retry {attempt + 2}/6 in {wait}s")
+                step(f"network/response problem for {host} ({type(e).__name__}: {e}); "
+                     f"retry {attempt + 2}/6 in {wait}s")
                 time.sleep(wait)
                 continue
-            fail(f"Could not resolve/reach Ozonetel host '{host}' after 6 attempts: {e}. "
+            fail(f"Could not reach Ozonetel host '{host}' or read a valid response after 6 attempts: {e}. "
                  "Check GitHub runner DNS/network or the OZONETEL_HOST repository variable.")
     return []
 
@@ -281,6 +292,12 @@ def main():
     for i, d in enumerate(days):
         if i: time.sleep(PACE_SECONDS)
         recs = fetch_day(host, key, user, d)
+        for retry in range(EMPTY_DAY_RETRIES):
+            if recs: break
+            step(f"{d:%d-%m-%Y}: Ozonetel returned 0 records; re-checking in {EMPTY_DAY_WAIT}s "
+                 f"({retry + 1}/{EMPTY_DAY_RETRIES})")
+            time.sleep(EMPTY_DAY_WAIT)
+            recs = fetch_day(host, key, user, d)
         per_day.append((d, len(recs)))
         rows, ncalls, nkept = build_rows(recs, allowed)
         note = f"{len(recs):,} legs -> {ncalls:,} call(s)"
