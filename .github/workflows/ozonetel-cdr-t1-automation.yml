@@ -3,10 +3,10 @@ run-name: Ozonetel CDR T-1 - ${{ github.event_name }} - ${{ github.run_number }}
 
 on:
   schedule:
-    # Primary 10:00 AM IST; idempotent safety retries at 10:30 AM and 11:00 AM IST.
+    # Primary 9:00 AM IST; safety retries at 9:30 AM and 10:00 AM IST, ahead of the 10:30 AM deadline.
+    - cron: "0 4 * * *"
     - cron: "30 4 * * *"
     - cron: "0 5 * * *"
-    - cron: "30 5 * * *"
   workflow_dispatch:
 
 permissions:
