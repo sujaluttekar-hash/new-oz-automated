@@ -3,10 +3,11 @@ run-name: Ozonetel CDR T-1 - ${{ github.event_name }} - ${{ github.run_number }}
 
 on:
   schedule:
-    # Primary 9:00 AM IST; safety retries at 9:30 AM and 10:00 AM IST, ahead of the 10:30 AM deadline.
+    # IST = UTC+5:30. Run at 9:00, 9:30 and 10:00 AM IST (03:30, 04:00, 04:30 UTC).
+    # These are retry opportunities; GitHub Actions does not guarantee exact start times.
+    - cron: "30 3 * * *"
     - cron: "0 4 * * *"
     - cron: "30 4 * * *"
-    - cron: "0 5 * * *"
   workflow_dispatch:
 
 permissions:
