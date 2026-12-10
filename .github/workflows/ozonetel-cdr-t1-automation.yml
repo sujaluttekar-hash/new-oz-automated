@@ -141,7 +141,7 @@ jobs:
               if not ips:
                   raise SystemExit(f"Public DNS could not resolve {host}: {payload}")
 
-              entries = "".join(f"{ip} {host}\\n" for ip in ips)
+              entries = "".join(f"{ip} {host}\n" for ip in ips)
               subprocess.run(
                   ["sudo", "tee", "-a", "/etc/hosts"],
                   input=entries,
@@ -170,9 +170,9 @@ jobs:
           print(f"Pulling T-1 CDR date: {value}", flush=True)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"CDR_DATE={value}\\n")
-              output.write(f"CDR_FROM_DATE={value}\\n")
-              output.write(f"CDR_TO_DATE={value}\\n")
+              output.write(f"CDR_DATE={value}\n")
+              output.write(f"CDR_FROM_DATE={value}\n")
+              output.write(f"CDR_TO_DATE={value}\n")
           PY
 
       - name: Pull yesterday's CDRs only
