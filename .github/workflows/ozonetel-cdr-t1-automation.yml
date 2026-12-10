@@ -34,7 +34,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate all required secrets and create Ozonetel config
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate required secrets and create Ozonetel config
         shell: bash
         run: |
           set -euo pipefail
@@ -53,39 +58,39 @@ jobs:
           missing = [name for name in required if not os.environ.get(name, "").strip()]
           if missing:
               raise SystemExit(
-                  "Missing GitHub Actions secrets/configuration: "
+                  "Missing GitHub Actions secrets: "
                   + ", ".join(missing)
-                  + ". Add them under Settings > Secrets and variables > Actions."
+                  + ". Add these exact names under Settings > Secrets and variables > Actions."
               )
 
           try:
               service_account = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
           except json.JSONDecodeError as exc:
               raise SystemExit(
-                  "GOOGLE_SERVICE_ACCOUNT_JSON is present but is not valid JSON."
+                  "GOOGLE_SERVICE_ACCOUNT_JSON exists but contains invalid JSON."
               ) from exc
 
-          if not isinstance(service_account, dict) or not service_account.get("client_email") or not service_account.get("private_key"):
+          if (
+              not isinstance(service_account, dict)
+              or not service_account.get("client_email")
+              or not service_account.get("private_key")
+          ):
               raise SystemExit(
-                  "GOOGLE_SERVICE_ACCOUNT_JSON is not a valid service-account credential object."
+                  "GOOGLE_SERVICE_ACCOUNT_JSON must contain client_email and private_key."
               )
 
-          cfg = configparser.ConfigParser()
-          cfg["ozonetel"] = {
+          config = configparser.ConfigParser()
+          config["ozonetel"] = {
               "host": os.environ["OZONETEL_HOST"],
               "api_key": os.environ["OZONETEL_API_KEY"],
               "user_name": os.environ["OZONETEL_USER_NAME"],
               "auth_mode": "auto",
           }
           with open("config.ini", "w", encoding="utf-8") as config_file:
-              cfg.write(config_file)
-          print("Required credentials are present; Ozonetel config created.")
-          PY
+              config.write(config_file)
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+          print("Required secrets validated and Ozonetel config created.", flush=True)
+          PY
 
       - name: Install dependencies
         run: python -m pip install --upgrade pip gspread google-auth
@@ -108,12 +113,13 @@ jobs:
               .split("/")[0]
               .split(":")[0]
           )
+
           try:
               socket.getaddrinfo(host, 443)
               print(f"DNS OK: {host}", flush=True)
           except OSError as exc:
               print(
-                  f"System DNS failed: {exc}; using Cloudflare DNS-over-HTTPS",
+                  f"System DNS failed: {exc}; trying Cloudflare DNS-over-HTTPS",
                   flush=True,
               )
               query = urllib.parse.urlencode({"name": host, "type": "A"})
@@ -133,11 +139,9 @@ jobs:
                   if answer.get("type") == 1
               })
               if not ips:
-                  raise SystemExit(
-                      f"Public DNS could not resolve {host}: {payload}"
-                  )
+                  raise SystemExit(f"Public DNS could not resolve {host}: {payload}")
 
-              entries = "".join(f"{ip} {host}\n" for ip in ips)
+              entries = "".join(f"{ip} {host}\\n" for ip in ips)
               subprocess.run(
                   ["sudo", "tee", "-a", "/etc/hosts"],
                   input=entries,
@@ -146,10 +150,7 @@ jobs:
                   stdout=subprocess.DEVNULL,
               )
               socket.getaddrinfo(host, 443)
-              print(
-                  f"DNS fallback OK: {host} -> {', '.join(ips)}",
-                  flush=True,
-              )
+              print(f"DNS fallback OK: {host} -> {', '.join(ips)}", flush=True)
           PY
 
       - name: Calculate yesterday in India time (T-1 only)
@@ -169,15 +170,17 @@ jobs:
           print(f"Pulling T-1 CDR date: {value}", flush=True)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"CDR_DATE={value}\n")
-              output.write(f"CDR_FROM_DATE={value}\n")
-              output.write(f"CDR_TO_DATE={value}\n")
+              output.write(f"CDR_DATE={value}\\n")
+              output.write(f"CDR_FROM_DATE={value}\\n")
+              output.write(f"CDR_TO_DATE={value}\\n")
           PY
 
       - name: Pull yesterday's CDRs only
         env:
           CDR_DATE: ${{ steps.dates.outputs.CDR_DATE }}
+        shell: bash
         run: |
+          set -euo pipefail
           rm -f ozonetel_cdr.csv
           python -u ozonetel_cdr_pull.py --date "$CDR_DATE"
 
@@ -185,4 +188,7 @@ jobs:
         env:
           CDR_FROM_DATE: ${{ steps.dates.outputs.CDR_FROM_DATE }}
           CDR_TO_DATE: ${{ steps.dates.outputs.CDR_TO_DATE }}
-        run: python -u upload_to_google_sheets.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u upload_to_google_sheets.py
