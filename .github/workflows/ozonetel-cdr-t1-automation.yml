@@ -3,8 +3,8 @@ run-name: Ozonetel CDR T-1 - ${{ github.event_name }} - ${{ github.run_number }}
 
 on:
   schedule:
-    # IST = UTC+5:30. Run at 9:00, 9:30 and 10:00 AM IST (03:30, 04:00, 04:30 UTC).
-    # These are retry opportunities; GitHub Actions does not guarantee exact start times.
+    # IST = UTC+5:30: 9:00, 9:30 and 10:00 AM IST.
+    # Scheduled starts are best-effort; GitHub Actions may delay them.
     - cron: "30 3 * * *"
     - cron: "0 4 * * *"
     - cron: "30 4 * * *"
@@ -29,9 +29,58 @@ jobs:
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
       GOOGLE_WORKSHEET_NAME: "ozontel dump"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Validate all required secrets and create Ozonetel config
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import configparser
+          import json
+          import os
+
+          required = (
+              "OZONETEL_API_KEY",
+              "OZONETEL_USER_NAME",
+              "GOOGLE_SERVICE_ACCOUNT_JSON",
+              "GOOGLE_SHEET_ID",
+          )
+          missing = [name for name in required if not os.environ.get(name, "").strip()]
+          if missing:
+              raise SystemExit(
+                  "Missing GitHub Actions secrets/configuration: "
+                  + ", ".join(missing)
+                  + ". Add them under Settings > Secrets and variables > Actions."
+              )
+
+          try:
+              service_account = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+          except json.JSONDecodeError as exc:
+              raise SystemExit(
+                  "GOOGLE_SERVICE_ACCOUNT_JSON is present but is not valid JSON."
+              ) from exc
+
+          if not isinstance(service_account, dict) or not service_account.get("client_email") or not service_account.get("private_key"):
+              raise SystemExit(
+                  "GOOGLE_SERVICE_ACCOUNT_JSON is not a valid service-account credential object."
+              )
+
+          cfg = configparser.ConfigParser()
+          cfg["ozonetel"] = {
+              "host": os.environ["OZONETEL_HOST"],
+              "api_key": os.environ["OZONETEL_API_KEY"],
+              "user_name": os.environ["OZONETEL_USER_NAME"],
+              "auth_mode": "auto",
+          }
+          with open("config.ini", "w", encoding="utf-8") as config_file:
+              cfg.write(config_file)
+          print("Required credentials are present; Ozonetel config created.")
+          PY
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -45,63 +94,84 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import json, os, socket, subprocess, urllib.parse, urllib.request
-          host = os.environ["OZONETEL_HOST"].replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
+          import json
+          import os
+          import socket
+          import subprocess
+          import urllib.parse
+          import urllib.request
+
+          host = (
+              os.environ["OZONETEL_HOST"]
+              .replace("https://", "")
+              .replace("http://", "")
+              .split("/")[0]
+              .split(":")[0]
+          )
           try:
               socket.getaddrinfo(host, 443)
               print(f"DNS OK: {host}", flush=True)
           except OSError as exc:
-              print(f"System DNS failed: {exc}; using Cloudflare DNS-over-HTTPS", flush=True)
-              query = urllib.parse.urlencode({"name": host, "type": "A"})
-              req = urllib.request.Request(
-                  "https://cloudflare-dns.com/dns-query?" + query,
-                  headers={"accept": "application/dns-json", "user-agent": "GitHubActions-Ozonetel-CDR"}
+              print(
+                  f"System DNS failed: {exc}; using Cloudflare DNS-over-HTTPS",
+                  flush=True,
               )
-              with urllib.request.urlopen(req, timeout=20) as response:
+              query = urllib.parse.urlencode({"name": host, "type": "A"})
+              request = urllib.request.Request(
+                  "https://cloudflare-dns.com/dns-query?" + query,
+                  headers={
+                      "accept": "application/dns-json",
+                      "user-agent": "GitHubActions-Ozonetel-CDR",
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=20) as response:
                   payload = json.loads(response.read().decode("utf-8"))
-              ips = sorted({a["data"] for a in payload.get("Answer", []) if a.get("type") == 1})
-              if not ips:
-                  raise SystemExit(f"Public DNS could not resolve {host}: {payload}")
-              entries = "".join(f"{ip} {host}\n" for ip in ips)
-              subprocess.run(["sudo", "tee", "-a", "/etc/hosts"], input=entries, text=True, check=True, stdout=subprocess.DEVNULL)
-              socket.getaddrinfo(host, 443)
-              print(f"DNS fallback OK: {host} -> {', '.join(ips)}", flush=True)
-          PY
 
-      - name: Validate credentials and create Ozonetel config
-        shell: bash
-        run: |
-          python - <<'PY'
-          import configparser, os
-          required = ("OZONETEL_API_KEY", "OZONETEL_USER_NAME")
-          missing = [key for key in required if not os.environ.get(key)]
-          if missing:
-              raise SystemExit("Missing GitHub Actions secrets: " + ", ".join(missing))
-          cfg = configparser.ConfigParser()
-          cfg["ozonetel"] = {
-              "host": os.environ["OZONETEL_HOST"],
-              "api_key": os.environ["OZONETEL_API_KEY"],
-              "user_name": os.environ["OZONETEL_USER_NAME"],
-              "auth_mode": "auto",
-          }
-          with open("config.ini", "w", encoding="utf-8") as f:
-              cfg.write(f)
+              ips = sorted({
+                  answer["data"]
+                  for answer in payload.get("Answer", [])
+                  if answer.get("type") == 1
+              })
+              if not ips:
+                  raise SystemExit(
+                      f"Public DNS could not resolve {host}: {payload}"
+                  )
+
+              entries = "".join(f"{ip} {host}\n" for ip in ips)
+              subprocess.run(
+                  ["sudo", "tee", "-a", "/etc/hosts"],
+                  input=entries,
+                  text=True,
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              socket.getaddrinfo(host, 443)
+              print(
+                  f"DNS fallback OK: {host} -> {', '.join(ips)}",
+                  flush=True,
+              )
           PY
 
       - name: Calculate yesterday in India time (T-1 only)
         id: dates
+        shell: bash
         run: |
           python - <<'PY'
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
           import os
-          yesterday = datetime.now(ZoneInfo("Asia/Kolkata")).date() - timedelta(days=1)
+
+          yesterday = (
+              datetime.now(ZoneInfo("Asia/Kolkata")).date()
+              - timedelta(days=1)
+          )
           value = yesterday.strftime("%d-%m-%Y")
           print(f"Pulling T-1 CDR date: {value}", flush=True)
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"CDR_DATE={value}\n")
-              f.write(f"CDR_FROM_DATE={value}\n")
-              f.write(f"CDR_TO_DATE={value}\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"CDR_DATE={value}\n")
+              output.write(f"CDR_FROM_DATE={value}\n")
+              output.write(f"CDR_TO_DATE={value}\n")
           PY
 
       - name: Pull yesterday's CDRs only
