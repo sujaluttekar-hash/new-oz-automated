@@ -1,6 +1,8 @@
 name: Ozonetel CDR - T-1 Daily
 
 on:
+  schedule:
+    - cron: '30 4 * * *' # 10:00 AM IST
   workflow_dispatch:
 
 permissions:
@@ -13,7 +15,7 @@ concurrency:
 jobs:
   pull-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 130
     env:
       TZ: Asia/Kolkata
       OZONETEL_HOST: ${{ vars.OZONETEL_HOST || 'in1-ccaas-api.ozonetel.com' }}
@@ -91,13 +93,30 @@ jobs:
           echo "yesterday=$YESTERDAY" >> "$GITHUB_OUTPUT"
           echo "T-1 CDR date: $YESTERDAY"
 
-      - name: Pull only T-1 CDR
-        run: |
-          rm -f ozonetel_cdr.csv
-          python -u ozonetel_cdr_pull.py --date "${{ steps.dates.outputs.yesterday }}"
-
-      - name: Upload only T-1 to Google Sheets
+      - name: Retry T-1 pull and upload until rows are added
+        shell: bash
         env:
           CDR_FROM_DATE: ${{ steps.dates.outputs.yesterday }}
           CDR_TO_DATE: ${{ steps.dates.outputs.yesterday }}
-        run: python -u upload_to_google_sheets.py
+        run: |
+          set +e
+          for attempt in $(seq 1 12); do
+            echo "Attempt $attempt/12"
+            rm -f ozonetel_cdr.csv
+            python -u ozonetel_cdr_pull.py --date "$CDR_FROM_DATE"
+            pull_status=$?
+            if [ "$pull_status" -eq 0 ]; then
+              python -u upload_to_google_sheets.py 2>&1 | tee upload-output.txt
+              upload_status=${PIPESTATUS[0]}
+              if [ "$upload_status" -eq 0 ] && grep -Eq 'Append successful: [1-9][0-9]* new rows appended' upload-output.txt; then
+                echo "New rows added. Stopping retries."
+                exit 0
+              fi
+              echo "No new rows added or upload failed. Will retry."
+            else
+              echo "Pull failed (exit $pull_status). Will retry."
+            fi
+            if [ "$attempt" -lt 12 ]; then sleep 600; fi
+          done
+          echo "No new rows added after 12 attempts."
+          exit 1
