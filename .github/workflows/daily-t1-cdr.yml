@@ -108,11 +108,15 @@ jobs:
             if [ "$pull_status" -eq 0 ]; then
               python -u upload_to_google_sheets.py 2>&1 | tee upload-output.txt
               upload_status=${PIPESTATUS[0]}
-              if [ "$upload_status" -eq 0 ] && grep -Eq 'Append successful: [1-9][0-9]* new rows appended' upload-output.txt; then
-                echo "New rows added. Stopping retries."
+              if [ "$upload_status" -eq 0 ] && grep -q '^Append successful:' upload-output.txt; then
+                if grep -q 'Append successful: 0 new rows appended' upload-output.txt; then
+                  echo "Upload completed successfully; all calls were already in the sheet. Stopping retries."
+                else
+                  echo "New rows added successfully. Stopping retries."
+                fi
                 exit 0
               fi
-              echo "No new rows added or upload failed. Will retry."
+              echo "Upload failed or did not confirm completion. Will retry."
             else
               echo "Pull failed (exit $pull_status). Will retry."
             fi
