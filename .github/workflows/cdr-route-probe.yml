@@ -1,4 +1,4 @@
-name: Temporary Ozonetel CDR host probe
+name: Temporary Ozonetel IPv4 route probe
 on:
   push:
     paths:
@@ -8,46 +8,50 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     env:
       OZONETEL_API_KEY: ${{ secrets.OZONETEL_API_KEY }}
       OZONETEL_USER_NAME: ${{ secrets.OZONETEL_USER_NAME }}
     steps:
-      - name: Test alternate host using generated token (read-only)
+      - name: Compare default and IPv4 CDR connections (read-only)
         run: |
           python - <<'PY'
-          import json, os, urllib.request, urllib.error, re
-          user=os.environ["OZONETEL_USER_NAME"]
+          import json, os, socket, time, urllib.request, urllib.error, re
+          host="in1-ccaas-api.ozonetel.com"
           key=os.environ["OZONETEL_API_KEY"]
-          domestic="https://in1-ccaas-api.ozonetel.com"
-          alternate="https://api.ccaas.ozonetel.com"
-          token_req=urllib.request.Request(domestic+"/ca_reports/CAToken/generateToken",data=json.dumps({"userName":user}).encode(),method="POST",headers={"apiKey":key,"Content-Type":"application/json"})
-          try:
-              with urllib.request.urlopen(token_req,timeout=60) as r:
-                  token_data=json.loads(r.read().decode("utf-8","replace"))
-              token=token_data.get("token") or token_data.get("data",{}).get("token") if isinstance(token_data,dict) else None
-              print(f"TOKEN generation_http=200 token_present={bool(token)}")
-          except urllib.error.HTTPError as e:
-              print(f"TOKEN generation_http={e.code}")
-              raise SystemExit(0)
-          if not token:
-              print("TOKEN response contained no recognized token field")
-              raise SystemExit(0)
+          user=os.environ["OZONETEL_USER_NAME"]
+          infos=socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)
+          ips=[]
+          for x in infos:
+              ip=x[4][0]
+              if ip not in ips: ips.append(ip)
+          print(f"DNS addresses for {host}: {', '.join(ips)}")
           body=json.dumps({"fromDate":"2026-12-29 00:00:00","toDate":"2026-12-29 23:59:59","userName":user}).encode()
-          req=urllib.request.Request(alternate+"/ca_reports/fetchCDRDetails",data=body,method="GET",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
-          try:
-              with urllib.request.urlopen(req,timeout=90) as r:
-                  raw=r.read().decode("utf-8","replace")
-                  print(f"CDR host=api.ccaas.ozonetel.com HTTP={r.status} server={r.headers.get('Server','?')} content_type={r.headers.get('Content-Type','?')} bytes={len(raw)}")
-                  try:
-                      data=json.loads(raw)
-                      if isinstance(data,dict):
-                          print(f"JSON keys={list(data.keys())[:25]} status={data.get('status')} message={str(data.get('message',''))[:100]}")
-                          for k,v in data.items():
-                              if isinstance(v,list): print(f"ARRAY {k} count={len(v)} fields={(list(v[0].keys())[:25] if v and isinstance(v[0],dict) else [])}")
-                  except Exception: print("Response is not JSON")
-          except urllib.error.HTTPError as e:
-              raw=e.read(500).decode("utf-8","replace")
-              t=re.search(r"<title[^>]*>(.*?)</title>",raw,re.I|re.S)
-              print(f"CDR host=api.ccaas.ozonetel.com HTTP={e.code} server={e.headers.get('Server','?')} title={(t.group(1) if t else 'none')}")
+          def do_probe(label):
+              req=urllib.request.Request(f"https://{host}/ca_reports/fetchCDRDetails",data=body,method="GET",headers={"apiKey":key,"Content-Type":"application/json","Accept":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r:
+                      raw=r.read().decode("utf-8","replace")
+                      print(f"RESULT {label} HTTP={r.status} server={r.headers.get('Server','?')} content_type={r.headers.get('Content-Type','?')} bytes={len(raw)}")
+                      try:
+                          d=json.loads(raw)
+                          if isinstance(d,dict):
+                              print(f"JSON keys={list(d.keys())[:20]} status={d.get('status')} message={str(d.get('message',''))[:100]}")
+                              for k,v in d.items():
+                                  if isinstance(v,list): print(f"ARRAY {k} count={len(v)} fields={(list(v[0].keys())[:20] if v and isinstance(v[0],dict) else [])}")
+                      except Exception: print("Response was not JSON")
+              except urllib.error.HTTPError as e:
+                  raw=e.read(500).decode("utf-8","replace")
+                  t=re.search(r"<title[^>]*>(.*?)</title>",raw,re.I|re.S)
+                  print(f"RESULT {label} HTTP={e.code} server={e.headers.get('Server','?')} title={(t.group(1) if t else 'none')}")
+          do_probe("default-address-family")
+          time.sleep(32)
+          original=socket.getaddrinfo
+          def ipv4_only(host_arg,*args,**kwargs):
+              result=original(host_arg,*args,**kwargs)
+              if host_arg==host:
+                  result=[x for x in result if x[0]==socket.AF_INET]
+              return result
+          socket.getaddrinfo=ipv4_only
+          do_probe("forced-IPv4")
           PY
