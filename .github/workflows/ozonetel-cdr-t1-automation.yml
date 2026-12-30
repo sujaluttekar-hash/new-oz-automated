@@ -289,6 +289,111 @@ jobs:
               output.write(f"CDR_TO_DATE={value}\n")
           PY
 
+      - name: Probe Ozonetel paginated CDR endpoint
+        shell: bash
+        env:
+          CDR_DATE: ${{ steps.dates.outputs.CDR_DATE }}
+        run: |
+          python - <<'PY'
+          import configparser
+          import datetime
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          config = configparser.ConfigParser()
+          config.read("config.ini")
+          api = config["ozonetel"]
+          host = re.sub(r"^https?://", "", api["host"].strip()).rstrip("/")
+          username = api["user_name"].strip()
+          api_key = api["api_key"].strip()
+          day = datetime.datetime.strptime(os.environ["CDR_DATE"], "%d-%m-%Y").date()
+
+          url = f"https://{host}/ca_reports/fetchCdrByPagination?" + urllib.parse.urlencode(
+              {"pageNo": 0, "pageSize": 1}
+          )
+          body = json.dumps({
+              "fromDate": day.strftime("%Y-%m-%d 00:00:00"),
+              "toDate": day.strftime("%Y-%m-%d 23:59:59"),
+              "userName": username,
+          }).encode("utf-8")
+          request = urllib.request.Request(
+              url, data=body, method="GET",
+              headers={"apiKey": api_key, "Content-Type": "application/json"},
+          )
+
+          raw = ""
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  raw = response.read().decode("utf-8", "replace").lstrip("\\ufeff")
+                  print(
+                      f"Paginated CDR probe HTTP {response.status}; "
+                      f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}; "
+                      f"response-bytes={len(raw.encode('utf-8'))}",
+                      flush=True,
+                  )
+          except urllib.error.HTTPError as exc:
+              raw = exc.read(4096).decode("utf-8", "replace")
+              title = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
+              title = re.sub(r"[^A-Za-z0-9 ._-]", "", title.group(1)).strip()[:80] if title else "none"
+              print(
+                  f"Paginated CDR probe HTTP {exc.code}; "
+                  f"content-type={exc.headers.get('Content-Type', 'unknown').split(';')[0]}; "
+                  f"server={exc.headers.get('Server', 'unknown')}; title={title}",
+                  flush=True,
+              )
+          except Exception as exc:
+              print(f"Paginated CDR probe connection error: {type(exc).__name__}", flush=True)
+
+          if raw:
+              try:
+                  payload = json.loads(raw)
+                  if isinstance(payload, dict):
+                      status = str(payload.get("status", "not-provided"))[:40]
+                      print(
+                          f"Paginated CDR JSON: status={status}; top-level-keys={','.join(sorted(map(str, payload.keys()))[:20])}",
+                          flush=True,
+                      )
+                      for key in ("details", "Details", "data", "Data", "message", "records", "result"):
+                          value = payload.get(key)
+                          if isinstance(value, list):
+                              first_keys = sorted(map(str, value[0].keys())) if value and isinstance(value[0], dict) else []
+                              print(
+                                  f"Paginated CDR rows: field={key}; count={len(value)}; "
+                                  f"first-row-keys={','.join(first_keys[:40])}",
+                                  flush=True,
+                              )
+                              break
+                          if isinstance(value, dict):
+                              nested = next((v for v in value.values() if isinstance(v, list)), None)
+                              if nested is not None:
+                                  first_keys = sorted(map(str, nested[0].keys())) if nested and isinstance(nested[0], dict) else []
+                                  print(
+                                      f"Paginated CDR rows: field={key}; count={len(nested)}; "
+                                      f"first-row-keys={','.join(first_keys[:40])}",
+                                      flush=True,
+                                  )
+                                  break
+                  elif isinstance(payload, list):
+                      first_keys = sorted(map(str, payload[0].keys())) if payload and isinstance(payload[0], dict) else []
+                      print(
+                          f"Paginated CDR JSON list: count={len(payload)}; "
+                          f"first-row-keys={','.join(first_keys[:40])}",
+                          flush=True,
+                      )
+                  else:
+                      print(f"Paginated CDR JSON type: {type(payload).__name__}", flush=True)
+              except json.JSONDecodeError:
+                  print("Paginated CDR probe returned non-JSON content.", flush=True)
+
+          # CDR reporting APIs are rate-limited; keep a gap before the main fetch.
+          time.sleep(31)
+          PY
+
       - name: Pull yesterday's CDRs only
         env:
           CDR_DATE: ${{ steps.dates.outputs.CDR_DATE }}
