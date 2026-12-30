@@ -175,6 +175,126 @@ jobs:
               output.write(f"CDR_TO_DATE={value}\n")
           PY
 
+      - name: Test Ozonetel CDR token authentication
+        shell: bash
+        env:
+          CDR_DATE: ${{ steps.dates.outputs.CDR_DATE }}
+        run: |
+          python - <<'PY'
+          import configparser
+          import datetime
+          import json
+          import re
+          import urllib.error
+          import urllib.request
+          import os
+
+          config = configparser.ConfigParser()
+          config.read("config.ini")
+          api = config["ozonetel"]
+          host = re.sub(r"^https?://", "", api["host"].strip()).rstrip("/")
+          username = api["user_name"].strip()
+          api_key = api["api_key"].strip()
+          day = datetime.datetime.strptime(os.environ["CDR_DATE"], "%d-%m-%Y").date()
+
+          token_url = f"https://{host}/ca_reports/CAToken/generateToken"
+          token_body = json.dumps({"userName": username}).encode("utf-8")
+          token_request = urllib.request.Request(
+              token_url, data=token_body, method="POST",
+              headers={"apiKey": api_key, "Content-Type": "application/json"},
+          )
+
+          token_value = None
+          try:
+              with urllib.request.urlopen(token_request, timeout=30) as response:
+                  token_raw = response.read().decode("utf-8", "replace").lstrip("\\ufeff")
+                  print(
+                      f"CDR token generation HTTP {response.status}; "
+                      f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}",
+                      flush=True,
+                  )
+              token_payload = json.loads(token_raw)
+              token_value = token_payload.get("token") or token_payload.get("access_token")
+              token_status = str(token_payload.get("status", "not-provided"))[:40]
+              token_message = token_payload.get("message", "not-provided")
+              if isinstance(token_message, (dict, list)):
+                  token_message = f"{type(token_message).__name__} with {len(token_message)} item(s)"
+              else:
+                  token_message = re.sub(r"[^A-Za-z0-9 _.,:-]", "", str(token_message))[:120]
+              print(
+                  f"CDR token generation JSON: status={token_status}; "
+                  f"message={token_message}; token_present={bool(token_value)}",
+                  flush=True,
+              )
+          except urllib.error.HTTPError as exc:
+              token_raw = exc.read(4096).decode("utf-8", "replace")
+              title = re.search(r"<title[^>]*>(.*?)</title>", token_raw, re.I | re.S)
+              title_text = re.sub(r"[^A-Za-z0-9 ._-]", "", title.group(1)).strip()[:80] if title else "none"
+              print(
+                  f"CDR token generation HTTP {exc.code}; "
+                  f"server={exc.headers.get('Server', 'unknown')}; title={title_text}",
+                  flush=True,
+              )
+          except Exception as exc:
+              print(f"CDR token generation error: {type(exc).__name__}", flush=True)
+
+          if token_value:
+              cdr_body = json.dumps({
+                  "fromDate": day.strftime("%Y-%m-%d 00:00:00"),
+                  "toDate": day.strftime("%Y-%m-%d 23:59:59"),
+                  "userName": username,
+              }).encode("utf-8")
+              cdr_request = urllib.request.Request(
+                  f"https://{host}/ca_reports/fetchCDRDetails",
+                  data=cdr_body,
+                  method="GET",
+                  headers={
+                      "Authorization": "Bearer " + token_value,
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(cdr_request, timeout=60) as response:
+                      cdr_raw = response.read().decode("utf-8", "replace").lstrip("\\ufeff")
+                      print(
+                          f"CDR Bearer fetch HTTP {response.status}; "
+                          f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}; "
+                          f"bytes={len(cdr_raw.encode('utf-8'))}",
+                          flush=True,
+                      )
+                  cdr_payload = json.loads(cdr_raw)
+                  if isinstance(cdr_payload, dict):
+                      cdr_status = str(cdr_payload.get("status", "not-provided"))[:40]
+                      for key in ("details", "Details", "data", "Data"):
+                          if isinstance(cdr_payload.get(key), list):
+                              print(
+                                  f"CDR Bearer JSON: status={cdr_status}; "
+                                  f"rows={len(cdr_payload[key])}; field={key}",
+                                  flush=True,
+                              )
+                              break
+                      else:
+                          message = cdr_payload.get("message", "not-provided")
+                          if isinstance(message, (dict, list)):
+                              message = f"{type(message).__name__} with {len(message)} item(s)"
+                          else:
+                              message = re.sub(r"[^A-Za-z0-9 _.,:-]", "", str(message))[:120]
+                          print(f"CDR Bearer JSON: status={cdr_status}; message={message}", flush=True)
+                  elif isinstance(cdr_payload, list):
+                      print(f"CDR Bearer JSON list: rows={len(cdr_payload)}", flush=True)
+              except urllib.error.HTTPError as exc:
+                  cdr_raw = exc.read(4096).decode("utf-8", "replace")
+                  title = re.search(r"<title[^>]*>(.*?)</title>", cdr_raw, re.I | re.S)
+                  title_text = re.sub(r"[^A-Za-z0-9 ._-]", "", title.group(1)).strip()[:80] if title else "none"
+                  print(
+                      f"CDR Bearer fetch HTTP {exc.code}; "
+                      f"server={exc.headers.get('Server', 'unknown')}; title={title_text}",
+                      flush=True,
+                  )
+              except Exception as exc:
+                  print(f"CDR Bearer fetch error: {type(exc).__name__}", flush=True)
+          PY
+
       - name: Pull yesterday's CDRs only
         env:
           CDR_DATE: ${{ steps.dates.outputs.CDR_DATE }}
