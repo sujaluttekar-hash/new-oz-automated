@@ -126,8 +126,7 @@ def fetch_day(host, key, user, day):
     headers = {"apiKey": key, "Content-Type": "application/json"}
     # GitHub-hosted runners can occasionally hit transient DNS/network failures.
     # Retry with backoff; never switch to an undocumented host or silently skip a day.
-    max_attempts = 8
-    for attempt in range(max_attempts):
+    for attempt in range(6):
         req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                      method="GET", headers=headers)
         try:
@@ -140,30 +139,18 @@ def fetch_day(host, key, user, day):
                     fail(f"API error for {day:%d-%m-%Y}: {res.get('message')}")
             return res if isinstance(res, list) else []
         except urllib.error.HTTPError as e:
-            raw = e.read(8192).decode("utf-8", "replace")
-            # Do not print response bodies or credentials: only safe routing metadata.
-            title = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
-            title = re.sub(r"[^a-zA-Z0-9 ._-]", "", title.group(1)).strip()[:100] if title else "none"
-            if e.code == 404:
-                step(f"404 diagnostic: host={host} path=/ca_reports/fetchCDRDetails "
-                     f"content-type={e.headers.get('Content-Type', 'unknown').split(';')[0]} "
-                     f"server={e.headers.get('Server', 'unknown')} "
-                     f"via={e.headers.get('Via', 'none')} title={title}")
-                fail(f"API HTTP 404 for {day:%d-%m-%Y}; outer workflow will retry later. "
-                     "Inspect routing diagnostic above.")
-            if e.code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
-                retry_after = e.headers.get("Retry-After", "")
-                wait = max(60, int(retry_after)) if retry_after.isdigit() else 60
-                step(f"HTTP {e.code} from {host} (attempt {attempt + 1}/{max_attempts}); waiting {wait}s and retrying")
-                time.sleep(wait); continue
-            fail(f"API HTTP {e.code} for {day:%d-%m-%Y}; see routing status above.")
+            txt = e.read().decode("utf-8", "replace")[:300]
+            if e.code == 429 and attempt < 5:
+                step(f"rate limited — waiting {PACE_SECONDS}s and retrying")
+                time.sleep(PACE_SECONDS); continue
+            fail(f"API error {e.code} for {day:%d-%m-%Y}: {txt}")
         except urllib.error.URLError as e:
-            if attempt < max_attempts - 1:
+            if attempt < 5:
                 wait = min(15 * (2 ** attempt), 90)
-                step(f"DNS/network connection failed for {host} ({e}); retry {attempt + 2}/{max_attempts} in {wait}s")
+                step(f"DNS/network connection failed for {host} ({e}); retry {attempt + 2}/6 in {wait}s")
                 time.sleep(wait)
                 continue
-            fail(f"Could not resolve/reach Ozonetel host '{host}' after {max_attempts} attempts: {e}. "
+            fail(f"Could not resolve/reach Ozonetel host '{host}' after 6 attempts: {e}. "
                  "Check GitHub runner DNS/network or the OZONETEL_HOST repository variable.")
     return []
 
