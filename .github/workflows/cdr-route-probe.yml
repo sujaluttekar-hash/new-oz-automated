@@ -1,0 +1,40 @@
+name: Temporary Ozonetel HTTP client comparison
+on:
+  push:
+    paths:
+      - ".github/workflows/cdr-route-probe.yml"
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      OZONETEL_HOST: ${{ vars.OZONETEL_HOST || 'in1-ccaas-api.ozonetel.com' }}
+      OZONETEL_API_KEY: ${{ secrets.OZONETEL_API_KEY }}
+      OZONETEL_USER_NAME: ${{ secrets.OZONETEL_USER_NAME }}
+    steps:
+      - name: Compare curl and requests GET body behavior
+        run: |
+          python -m pip install --quiet requests
+          BODY="$(python - <<'PY'
+          import json,os
+          print(json.dumps({"fromDate":"2026-12-29 00:00:00","toDate":"2026-12-29 23:59:59","userName":os.environ["OZONETEL_USER_NAME"]}))
+          PY
+          )"
+          echo "Testing CDR route using curl"
+          curl --silent --show-error --max-time 75             --request GET "https://$OZONETEL_HOST/ca_reports/fetchCDRDetails"             --header "apiKey: $OZONETEL_API_KEY"             --header "Content-Type: application/json"             --header "Accept: application/json"             --data-binary "$BODY"             --dump-header /tmp/cdr-headers.txt             --output /tmp/cdr-body.txt             --write-out "CURL_RESULT http=%{http_code} bytes=%{size_download} remote_ip=%{remote_ip}\n" || true
+          grep -Ei '^(HTTP/|server:|content-type:)' /tmp/cdr-headers.txt | tail -5 || true
+          python - <<'PY'
+          import os,requests,re
+          host=os.environ["OZONETEL_HOST"]
+          body={"fromDate":"2026-12-29 00:00:00","toDate":"2026-12-29 23:59:59","userName":os.environ["OZONETEL_USER_NAME"]}
+          r=requests.get(f"https://{host}/ca_reports/fetchCDRDetails",headers={"apiKey":os.environ["OZONETEL_API_KEY"],"Content-Type":"application/json","Accept":"application/json"},json=body,timeout=75)
+          print(f"REQUESTS_RESULT http={r.status_code} bytes={len(r.content)} server={r.headers.get('Server','?')} type={r.headers.get('Content-Type','?')}")
+          try:
+              d=r.json()
+              if isinstance(d,dict): print(f"JSON keys={list(d.keys())[:25]} status={d.get('status')} message={str(d.get('message',''))[:120]}")
+          except Exception:
+              m=re.search(r"<title[^>]*>(.*?)</title>",r.text,re.I|re.S)
+              print(f"BODY_TITLE={(m.group(1) if m else 'not-json')}")
+          PY
