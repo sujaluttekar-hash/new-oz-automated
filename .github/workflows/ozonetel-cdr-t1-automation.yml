@@ -153,6 +153,29 @@ jobs:
               print(f"DNS fallback OK: {host} -> {', '.join(ips)}", flush=True)
           PY
 
+      - name: Identify runner public IP for Ozonetel API allowlist checks
+        shell: bash
+        run: |
+          python - <<'PY'
+          import urllib.request
+
+          endpoints = (
+              "https://api.ipify.org",
+              "https://checkip.amazonaws.com",
+          )
+          for endpoint in endpoints:
+              try:
+                  with urllib.request.urlopen(endpoint, timeout=10) as response:
+                      address = response.read(100).decode("ascii", "replace").strip()
+                  if address:
+                      print(f"Runner outbound public IP: {address}", flush=True)
+                      break
+              except Exception as exc:
+                  print(f"Public IP lookup failed via {endpoint}: {type(exc).__name__}", flush=True)
+          else:
+              print("WARNING: Unable to determine runner outbound public IP.", flush=True)
+          PY
+
       - name: Calculate yesterday in India time (T-1 only)
         id: dates
         shell: bash
