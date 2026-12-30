@@ -217,7 +217,7 @@ jobs:
 
           try:
               with urllib.request.urlopen(request, timeout=30) as response:
-                  raw = response.read().decode("utf-8", "replace").lstrip("\\ufeff")
+                  raw = response.read().decode("utf-8", "replace").lstrip("\ufeff")
                   print(
                       f"Basic API preflight HTTP {response.status}; "
                       f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}; "
