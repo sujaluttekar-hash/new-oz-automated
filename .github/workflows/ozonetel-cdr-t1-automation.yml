@@ -439,7 +439,64 @@ jobs:
               except json.JSONDecodeError:
                   print("Reports namespace control returned non-JSON content.", flush=True)
 
-          # CDR reporting APIs are rate-limited; keep a gap before the main fetch.
+          def probe_variant(label, endpoint, method, payload_body):
+              probe_request = urllib.request.Request(
+                  endpoint, data=payload_body, method=method,
+                  headers={"apiKey": api_key, "Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(probe_request, timeout=60) as response:
+                      response_text = response.read().decode("utf-8", "replace").lstrip("\\ufeff")
+                      print(
+                          f"{label} HTTP {response.status}; "
+                          f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}; "
+                          f"bytes={len(response_text.encode('utf-8'))}",
+                          flush=True,
+                      )
+              except urllib.error.HTTPError as exc:
+                  response_text = exc.read(4096).decode("utf-8", "replace")
+                  title_match = re.search(r"<title[^>]*>(.*?)</title>", response_text, re.I | re.S)
+                  title_text = re.sub(r"[^A-Za-z0-9 ._-]", "", title_match.group(1)).strip()[:80] if title_match else "none"
+                  print(
+                      f"{label} HTTP {exc.code}; server={exc.headers.get('Server', 'unknown')}; "
+                      f"content-type={exc.headers.get('Content-Type', 'unknown').split(';')[0]}; title={title_text}",
+                      flush=True,
+                  )
+              except Exception as exc:
+                  print(f"{label} connection error: {type(exc).__name__}", flush=True)
+                  response_text = ""
+
+              if response_text:
+                  try:
+                      result = json.loads(response_text)
+                      if isinstance(result, dict):
+                          result_status = str(result.get("status", "not-provided"))[:40]
+                          result_message = result.get("message", "not-provided")
+                          if isinstance(result_message, (list, dict)):
+                              result_message = f"{type(result_message).__name__} with {len(result_message)} item(s)"
+                          else:
+                              result_message = re.sub(r"[^A-Za-z0-9 _.,:-]", "", str(result_message))[:100]
+                          print(f"{label} JSON: status={result_status}; message={result_message}", flush=True)
+                      elif isinstance(result, list):
+                          print(f"{label} JSON list: {len(result)} item(s)", flush=True)
+                  except json.JSONDecodeError:
+                      print(f"{label} returned non-JSON content.", flush=True)
+
+          # One request at a time: CDR endpoints are limited to two requests per minute.
+          time.sleep(31)
+          details_post_url = f"https://{host}/ca_reports/fetchCDRDetails"
+          probe_variant("CDR details POST variant", details_post_url, "POST", body)
+
+          time.sleep(31)
+          legacy_body = json.dumps({
+              "fromDate": day.strftime("%Y-%m-%d 00:00:00"),
+              "toDate": day.strftime("%Y-%m-%d 23:59:59"),
+              "userName": username,
+              "ucid": "0",
+          }).encode("utf-8")
+          legacy_ucid_url = f"https://{host}/Reports/fetchCdrByUCID"
+          probe_variant("Legacy Reports UCID route", legacy_ucid_url, "GET", legacy_body)
+
           time.sleep(31)
           PY
 
