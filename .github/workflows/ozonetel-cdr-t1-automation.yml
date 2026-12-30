@@ -9,11 +9,6 @@ on:
     - cron: "0 4 * * *"
     - cron: "30 4 * * *"
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - ".diagnostics/ozonetel-preflight-trigger.txt"
 
 permissions:
   contents: read
