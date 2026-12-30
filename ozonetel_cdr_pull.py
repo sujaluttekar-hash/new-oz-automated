@@ -126,7 +126,8 @@ def fetch_day(host, key, user, day):
     headers = {"apiKey": key, "Content-Type": "application/json", "Accept": "application/json"}
     # GitHub-hosted runners can occasionally hit transient DNS/network failures.
     # Retry with backoff; never switch to an undocumented host or silently skip a day.
-    for attempt in range(6):
+    max_attempts = 8
+    for attempt in range(max_attempts):
         req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                      method="GET", headers=headers)
         try:
@@ -140,17 +141,19 @@ def fetch_day(host, key, user, day):
             return res if isinstance(res, list) else []
         except urllib.error.HTTPError as e:
             txt = e.read().decode("utf-8", "replace")[:300]
-            if e.code in (404, 429, 500, 502, 503, 504) and attempt < 5:
-                step(f"rate limited — waiting {PACE_SECONDS}s and retrying")
-                time.sleep(PACE_SECONDS); continue
+            if e.code in (404, 429, 500, 502, 503, 504) and attempt < max_attempts - 1:
+                retry_after = e.headers.get("Retry-After", "")
+                wait = max(60, int(retry_after)) if retry_after.isdigit() else 60
+                step(f"HTTP {e.code} from {host} (attempt {attempt + 1}/{max_attempts}); waiting {wait}s and retrying")
+                time.sleep(wait); continue
             fail(f"API error {e.code} for {day:%d-%m-%Y}: {txt}")
         except urllib.error.URLError as e:
-            if attempt < 5:
+            if attempt < max_attempts - 1:
                 wait = min(15 * (2 ** attempt), 90)
-                step(f"DNS/network connection failed for {host} ({e}); retry {attempt + 2}/6 in {wait}s")
+                step(f"DNS/network connection failed for {host} ({e}); retry {attempt + 2}/{max_attempts} in {wait}s")
                 time.sleep(wait)
                 continue
-            fail(f"Could not resolve/reach Ozonetel host '{host}' after 6 attempts: {e}. "
+            fail(f"Could not resolve/reach Ozonetel host '{host}' after {max_attempts} attempts: {e}. "
                  "Check GitHub runner DNS/network or the OZONETEL_HOST repository variable.")
     return []
 
