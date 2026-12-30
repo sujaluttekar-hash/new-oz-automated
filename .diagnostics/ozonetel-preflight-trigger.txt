@@ -1,0 +1,1 @@
+Temporary one-shot trigger for Ozonetel CDR preflight diagnostics. Safe to delete after the run.
