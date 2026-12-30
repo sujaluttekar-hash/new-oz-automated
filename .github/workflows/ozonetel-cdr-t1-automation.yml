@@ -390,6 +390,55 @@ jobs:
               except json.JSONDecodeError:
                   print("Paginated CDR probe returned non-JSON content.", flush=True)
 
+          # Control probe: another documented read-only endpoint in the same reports namespace.
+          hold_url = f"https://{host}/ca_reports/getCustomerHoldData"
+          hold_body = json.dumps({
+              "fromDate": day.strftime("%Y-%m-%d"),
+              "toDate": day.strftime("%Y-%m-%d"),
+              "userName": username,
+          }).encode("utf-8")
+          hold_request = urllib.request.Request(
+              hold_url, data=hold_body, method="GET",
+              headers={"apiKey": api_key, "Content-Type": "application/json"},
+          )
+          hold_raw = ""
+          try:
+              with urllib.request.urlopen(hold_request, timeout=60) as response:
+                  hold_raw = response.read().decode("utf-8", "replace").lstrip("\\ufeff")
+                  print(
+                      f"Reports namespace control HTTP {response.status}; "
+                      f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}",
+                      flush=True,
+                  )
+          except urllib.error.HTTPError as exc:
+              hold_raw = exc.read(4096).decode("utf-8", "replace")
+              title = re.search(r"<title[^>]*>(.*?)</title>", hold_raw, re.I | re.S)
+              title = re.sub(r"[^A-Za-z0-9 ._-]", "", title.group(1)).strip()[:80] if title else "none"
+              print(
+                  f"Reports namespace control HTTP {exc.code}; "
+                  f"server={exc.headers.get('Server', 'unknown')}; title={title}",
+                  flush=True,
+              )
+          except Exception as exc:
+              print(f"Reports namespace control connection error: {type(exc).__name__}", flush=True)
+
+          if hold_raw:
+              try:
+                  hold_payload = json.loads(hold_raw)
+                  if isinstance(hold_payload, dict):
+                      hold_status = str(hold_payload.get("status", "not-provided"))[:40]
+                      hold_message = hold_payload.get("message", "not-provided")
+                      if isinstance(hold_message, (list, dict)):
+                          hold_message = f"{type(hold_message).__name__} with {len(hold_message)} item(s)"
+                      else:
+                          hold_message = re.sub(r"[^A-Za-z0-9 _.,:-]", "", str(hold_message))[:120]
+                      print(
+                          f"Reports namespace control JSON: status={hold_status}; message={hold_message}",
+                          flush=True,
+                      )
+              except json.JSONDecodeError:
+                  print("Reports namespace control returned non-JSON content.", flush=True)
+
           # CDR reporting APIs are rate-limited; keep a gap before the main fetch.
           time.sleep(31)
           PY
