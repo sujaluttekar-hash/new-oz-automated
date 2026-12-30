@@ -140,13 +140,23 @@ def fetch_day(host, key, user, day):
                     fail(f"API error for {day:%d-%m-%Y}: {res.get('message')}")
             return res if isinstance(res, list) else []
         except urllib.error.HTTPError as e:
-            txt = e.read().decode("utf-8", "replace")[:300]
-            if e.code in (404, 429, 500, 502, 503, 504) and attempt < max_attempts - 1:
+            raw = e.read(8192).decode("utf-8", "replace")
+            # Do not print response bodies or credentials: only safe routing metadata.
+            title = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
+            title = re.sub(r"[^a-zA-Z0-9 ._-]", "", title.group(1)).strip()[:100] if title else "none"
+            if e.code == 404:
+                step(f"404 diagnostic: host={host} path=/ca_reports/fetchCDRDetails "
+                     f"content-type={e.headers.get('Content-Type', 'unknown').split(';')[0]} "
+                     f"server={e.headers.get('Server', 'unknown')} "
+                     f"via={e.headers.get('Via', 'none')} title={title}")
+                fail(f"API HTTP 404 for {day:%d-%m-%Y}; outer workflow will retry later. "
+                     "Inspect routing diagnostic above.")
+            if e.code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
                 retry_after = e.headers.get("Retry-After", "")
                 wait = max(60, int(retry_after)) if retry_after.isdigit() else 60
                 step(f"HTTP {e.code} from {host} (attempt {attempt + 1}/{max_attempts}); waiting {wait}s and retrying")
                 time.sleep(wait); continue
-            fail(f"API error {e.code} for {day:%d-%m-%Y}: {txt}")
+            fail(f"API HTTP {e.code} for {day:%d-%m-%Y}; see routing status above.")
         except urllib.error.URLError as e:
             if attempt < max_attempts - 1:
                 wait = min(15 * (2 ** attempt), 90)
