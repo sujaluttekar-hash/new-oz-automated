@@ -1,4 +1,4 @@
-name: Temporary Ozonetel CDR route probe
+name: Temporary Ozonetel CDR host probe
 on:
   push:
     paths:
@@ -8,51 +8,32 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     env:
-      OZONETEL_HOST: ${{ vars.OZONETEL_HOST || 'in1-ccaas-api.ozonetel.com' }}
       OZONETEL_API_KEY: ${{ secrets.OZONETEL_API_KEY }}
       OZONETEL_USER_NAME: ${{ secrets.OZONETEL_USER_NAME }}
     steps:
-      - name: Test documented CDR pagination request (read-only)
+      - name: Test alternate CCAAS host (read-only)
         run: |
           python - <<'PY'
-          import json, os, urllib.parse, urllib.request, urllib.error, re, time
-          host=os.environ["OZONETEL_HOST"].replace("https://","").replace("http://","").strip("/")
-          key=os.environ["OZONETEL_API_KEY"]
-          user=os.environ["OZONETEL_USER_NAME"]
-          body=json.dumps({
-              "fromDate":"2026-12-29 00:00:00",
-              "toDate":"2026-12-29 23:59:59",
-              "userName":user
-          }).encode()
-          def probe(path, page):
-              url=f"https://{host}{path}?"+urllib.parse.urlencode({"pageNo":page,"pageSize":1000})
-              req=urllib.request.Request(url,data=body,method="GET",headers={
-                  "apiKey":key,"Content-Type":"application/json","Accept":"application/json"
-              })
-              try:
-                  with urllib.request.urlopen(req,timeout=90) as r:
-                      raw=r.read().decode("utf-8","replace").lstrip("\\ufeff")
-                      print(f"RESULT path={path} pageNo={page} HTTP={r.status} server={r.headers.get('Server','?')} content_type={r.headers.get('Content-Type','?')} bytes={len(raw)}")
-              except urllib.error.HTTPError as e:
-                  raw=e.read(1200).decode("utf-8","replace")
-                  title=re.search(r"<title[^>]*>(.*?)</title>",raw,re.I|re.S)
-                  print(f"RESULT path={path} pageNo={page} HTTP={e.code} server={e.headers.get('Server','?')} title={(title.group(1).strip() if title else 'none')} body_prefix={re.sub(r'\\s+',' ',raw)[:260]}")
-                  return
-              try:
-                  data=json.loads(raw)
-              except Exception as e:
-                  print(f"RESPONSE not_json={type(e).__name__}")
-                  return
-              if isinstance(data,dict):
-                  print(f"JSON top_keys={list(data.keys())[:30]} status={data.get('status')} message={str(data.get('message',''))[:120]}")
-                  for k,v in data.items():
-                      if isinstance(v,list):
-                          print(f"ARRAY key={k} count={len(v)} first_record_keys={(list(v[0].keys())[:35] if v and isinstance(v[0],dict) else [])}")
-              elif isinstance(data,list):
-                  print(f"JSON list_count={len(data)} first_record_keys={(list(data[0].keys())[:35] if data and isinstance(data[0],dict) else [])}")
-          probe("/ca_reports/fetchCdrByPagination",0)
-          time.sleep(32)
-          probe("/ca_reports/fetchCdrByPagination",1)
+          import json, os, urllib.request, urllib.error, re
+          host="api.ccaas.ozonetel.com"
+          body=json.dumps({"fromDate":"2026-12-29 00:00:00","toDate":"2026-12-29 23:59:59","userName":os.environ["OZONETEL_USER_NAME"]}).encode()
+          url=f"https://{host}/ca_reports/fetchCDRDetails"
+          req=urllib.request.Request(url,data=body,method="GET",headers={"apiKey":os.environ["OZONETEL_API_KEY"],"Content-Type":"application/json","Accept":"application/json"})
+          try:
+              with urllib.request.urlopen(req,timeout=90) as r:
+                  raw=r.read().decode("utf-8","replace")
+                  print(f"RESULT host={host} HTTP={r.status} server={r.headers.get('Server','?')} content_type={r.headers.get('Content-Type','?')} bytes={len(raw)}")
+                  try:
+                      data=json.loads(raw)
+                      if isinstance(data,dict):
+                          print(f"JSON keys={list(data.keys())[:25]} status={data.get('status')} message={str(data.get('message',''))[:100]}")
+                          for k,v in data.items():
+                              if isinstance(v,list): print(f"ARRAY {k} count={len(v)} fields={(list(v[0].keys())[:20] if v and isinstance(v[0],dict) else [])}")
+                  except Exception: print("Response is not JSON")
+          except urllib.error.HTTPError as e:
+              raw=e.read(500).decode("utf-8","replace")
+              t=re.search(r"<title[^>]*>(.*?)</title>",raw,re.I|re.S)
+              print(f"RESULT host={host} HTTP={e.code} server={e.headers.get('Server','?')} title={(t.group(1) if t else 'none')}")
           PY
