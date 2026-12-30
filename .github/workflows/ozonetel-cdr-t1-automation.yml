@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ozonetel-cdr-t1-automation
+  group: ozonetel-cdr-refresh
   cancel-in-progress: false
 
 jobs:
