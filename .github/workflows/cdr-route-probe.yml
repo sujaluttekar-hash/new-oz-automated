@@ -13,27 +13,41 @@ jobs:
       OZONETEL_API_KEY: ${{ secrets.OZONETEL_API_KEY }}
       OZONETEL_USER_NAME: ${{ secrets.OZONETEL_USER_NAME }}
     steps:
-      - name: Test alternate CCAAS host (read-only)
+      - name: Test alternate host using generated token (read-only)
         run: |
           python - <<'PY'
           import json, os, urllib.request, urllib.error, re
-          host="api.ccaas.ozonetel.com"
-          body=json.dumps({"fromDate":"2026-12-29 00:00:00","toDate":"2026-12-29 23:59:59","userName":os.environ["OZONETEL_USER_NAME"]}).encode()
-          url=f"https://{host}/ca_reports/fetchCDRDetails"
-          req=urllib.request.Request(url,data=body,method="GET",headers={"apiKey":os.environ["OZONETEL_API_KEY"],"Content-Type":"application/json","Accept":"application/json"})
+          user=os.environ["OZONETEL_USER_NAME"]
+          key=os.environ["OZONETEL_API_KEY"]
+          domestic="https://in1-ccaas-api.ozonetel.com"
+          alternate="https://api.ccaas.ozonetel.com"
+          token_req=urllib.request.Request(domestic+"/ca_reports/CAToken/generateToken",data=json.dumps({"userName":user}).encode(),method="POST",headers={"apiKey":key,"Content-Type":"application/json"})
+          try:
+              with urllib.request.urlopen(token_req,timeout=60) as r:
+                  token_data=json.loads(r.read().decode("utf-8","replace"))
+              token=token_data.get("token") or token_data.get("data",{}).get("token") if isinstance(token_data,dict) else None
+              print(f"TOKEN generation_http=200 token_present={bool(token)}")
+          except urllib.error.HTTPError as e:
+              print(f"TOKEN generation_http={e.code}")
+              raise SystemExit(0)
+          if not token:
+              print("TOKEN response contained no recognized token field")
+              raise SystemExit(0)
+          body=json.dumps({"fromDate":"2026-12-29 00:00:00","toDate":"2026-12-29 23:59:59","userName":user}).encode()
+          req=urllib.request.Request(alternate+"/ca_reports/fetchCDRDetails",data=body,method="GET",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"})
           try:
               with urllib.request.urlopen(req,timeout=90) as r:
                   raw=r.read().decode("utf-8","replace")
-                  print(f"RESULT host={host} HTTP={r.status} server={r.headers.get('Server','?')} content_type={r.headers.get('Content-Type','?')} bytes={len(raw)}")
+                  print(f"CDR host=api.ccaas.ozonetel.com HTTP={r.status} server={r.headers.get('Server','?')} content_type={r.headers.get('Content-Type','?')} bytes={len(raw)}")
                   try:
                       data=json.loads(raw)
                       if isinstance(data,dict):
                           print(f"JSON keys={list(data.keys())[:25]} status={data.get('status')} message={str(data.get('message',''))[:100]}")
                           for k,v in data.items():
-                              if isinstance(v,list): print(f"ARRAY {k} count={len(v)} fields={(list(v[0].keys())[:20] if v and isinstance(v[0],dict) else [])}")
+                              if isinstance(v,list): print(f"ARRAY {k} count={len(v)} fields={(list(v[0].keys())[:25] if v and isinstance(v[0],dict) else [])}")
                   except Exception: print("Response is not JSON")
           except urllib.error.HTTPError as e:
               raw=e.read(500).decode("utf-8","replace")
               t=re.search(r"<title[^>]*>(.*?)</title>",raw,re.I|re.S)
-              print(f"RESULT host={host} HTTP={e.code} server={e.headers.get('Server','?')} title={(t.group(1) if t else 'none')}")
+              print(f"CDR host=api.ccaas.ozonetel.com HTTP={e.code} server={e.headers.get('Server','?')} title={(t.group(1) if t else 'none')}")
           PY
