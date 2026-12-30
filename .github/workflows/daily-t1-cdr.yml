@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ozonetel-cdr-t1
+  group: ozonetel-cdr-refresh
   cancel-in-progress: false
 
 jobs:
