@@ -217,11 +217,12 @@ jobs:
 
           try:
               with urllib.request.urlopen(request, timeout=30) as response:
-                  raw = response.read(16384).decode("utf-8", "replace")
+                  raw = response.read().decode("utf-8", "replace").lstrip("\\ufeff")
                   print(
                       f"Basic API preflight HTTP {response.status}; "
                       f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}; "
-                      f"server={response.headers.get('Server', 'unknown')}",
+                      f"server={response.headers.get('Server', 'unknown')}; "
+                      f"response-bytes={len(raw.encode('utf-8'))}",
                       flush=True,
                   )
           except urllib.error.HTTPError as exc:
@@ -240,11 +241,20 @@ jobs:
               try:
                   payload = json.loads(raw)
                   if isinstance(payload, dict):
-                      status = str(payload.get("status", "not-provided"))[:40]
-                      message = str(payload.get("message", "not-provided"))
-                      message = re.sub(r"[^A-Za-z0-9 _.,:-]", "", message)[:160]
+                      status = str(payload.get("status", payload.get("success", "not-provided")))[:40]
+                      message = payload.get("message", "not-provided")
+                      if isinstance(message, (list, dict)):
+                          message_summary = f"{type(message).__name__} with {len(message)} item(s)"
+                      else:
+                          message_summary = re.sub(r"[^A-Za-z0-9 _.,:-]", "", str(message))[:160]
+                      data = payload.get("data")
+                      if isinstance(data, (list, dict)):
+                          data_summary = f"{type(data).__name__} with {len(data)} item(s)"
+                      else:
+                          data_summary = type(data).__name__
                       print(
-                          f"Basic API preflight JSON response: status={status}; message={message}",
+                          f"Basic API preflight JSON parsed: status={status}; "
+                          f"message={message_summary}; data={data_summary}",
                           flush=True,
                       )
                   elif isinstance(payload, list):
