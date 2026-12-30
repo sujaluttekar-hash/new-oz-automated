@@ -140,9 +140,28 @@ def fetch_day(host, key, user, day):
             return res if isinstance(res, list) else []
         except urllib.error.HTTPError as e:
             txt = e.read().decode("utf-8", "replace")[:300]
+            # A transient ALB routing response can surface as 404 even while
+            # the API hostname and other Java endpoints are healthy. Retry it
+            # twice, respecting the CDR API's 2-requests-per-minute pacing.
+            if e.code == 404 and attempt < 2:
+                step(
+                    f"HTTP 404 from CDR route — waiting {PACE_SECONDS}s before "
+                    f"retry {attempt + 2}/3"
+                )
+                time.sleep(PACE_SECONDS)
+                continue
             if e.code == 429 and attempt < 5:
                 step(f"rate limited — waiting {PACE_SECONDS}s and retrying")
-                time.sleep(PACE_SECONDS); continue
+                time.sleep(PACE_SECONDS)
+                continue
+            if e.code in (500, 502, 503, 504) and attempt < 5:
+                wait = min(15 * (2 ** attempt), 90)
+                step(
+                    f"temporary HTTP {e.code} from CDR API — waiting {wait}s "
+                    f"and retrying"
+                )
+                time.sleep(wait)
+                continue
             fail(f"API error {e.code} for {day:%d-%m-%Y}: {txt}")
         except urllib.error.URLError as e:
             if attempt < 5:
