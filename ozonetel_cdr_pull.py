@@ -123,7 +123,7 @@ def fetch_day(host, key, user, day):
     url = f"https://{host}/ca_reports/fetchCDRDetails"
     body = {"fromDate": day.strftime("%Y-%m-%d 00:00:00"),
             "toDate": day.strftime("%Y-%m-%d 23:59:59"), "userName": user}
-    headers = {"apiKey": key, "Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"apiKey": key, "Content-Type": "application/json"}
     # GitHub-hosted runners can occasionally hit transient DNS/network failures.
     # Retry with backoff; never switch to an undocumented host or silently skip a day.
     max_attempts = 8
