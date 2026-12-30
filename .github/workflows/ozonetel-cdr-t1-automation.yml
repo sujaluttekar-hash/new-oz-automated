@@ -176,6 +176,87 @@ jobs:
               print("WARNING: Unable to determine runner outbound public IP.", flush=True)
           PY
 
+      - name: Preflight Ozonetel Basic API access
+        shell: bash
+        run: |
+          python - <<'PY'
+          import configparser
+          import json
+          import re
+          import socket
+          import urllib.error
+          import urllib.request
+
+          config = configparser.ConfigParser()
+          config.read("config.ini")
+          api = config["ozonetel"]
+          host = re.sub(r"^https?://", "", api["host"].strip()).rstrip("/")
+          username = api["user_name"].strip()
+          api_key = api["api_key"].strip()
+
+          try:
+              addresses = sorted({
+                  item[4][0]
+                  for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+              })
+              print("Ozonetel DNS A/AAAA results: " + ", ".join(addresses), flush=True)
+          except OSError as exc:
+              print(f"Ozonetel DNS address inspection failed: {type(exc).__name__}", flush=True)
+
+          url = f"https://{host}/ca_apis/getAvailableCampaigns"
+          body = json.dumps({"userName": username}).encode("utf-8")
+          request = urllib.request.Request(
+              url,
+              data=body,
+              method="GET",
+              headers={
+                  "apiKey": api_key,
+                  "Content-Type": "application/json",
+              },
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  raw = response.read(16384).decode("utf-8", "replace")
+                  print(
+                      f"Basic API preflight HTTP {response.status}; "
+                      f"content-type={response.headers.get('Content-Type', 'unknown').split(';')[0]}; "
+                      f"server={response.headers.get('Server', 'unknown')}",
+                      flush=True,
+                  )
+          except urllib.error.HTTPError as exc:
+              raw = exc.read(4096).decode("utf-8", "replace")
+              print(
+                  f"Basic API preflight HTTP {exc.code}; "
+                  f"content-type={exc.headers.get('Content-Type', 'unknown').split(';')[0]}; "
+                  f"server={exc.headers.get('Server', 'unknown')}",
+                  flush=True,
+              )
+          except Exception as exc:
+              print(f"Basic API preflight connection error: {type(exc).__name__}", flush=True)
+              raw = ""
+
+          if raw:
+              try:
+                  payload = json.loads(raw)
+                  if isinstance(payload, dict):
+                      status = str(payload.get("status", "not-provided"))[:40]
+                      message = str(payload.get("message", "not-provided"))
+                      message = re.sub(r"[^A-Za-z0-9 _.,:-]", "", message)[:160]
+                      print(
+                          f"Basic API preflight JSON response: status={status}; message={message}",
+                          flush=True,
+                      )
+                  elif isinstance(payload, list):
+                      print(f"Basic API preflight JSON response: list with {len(payload)} item(s)", flush=True)
+                  else:
+                      print(f"Basic API preflight JSON response type: {type(payload).__name__}", flush=True)
+              except json.JSONDecodeError:
+                  title = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
+                  title = re.sub(r"[^A-Za-z0-9 ._-]", "", title.group(1)).strip()[:80] if title else "none"
+                  print(f"Basic API preflight non-JSON response; title={title}", flush=True)
+          PY
+
       - name: Calculate yesterday in India time (T-1 only)
         id: dates
         shell: bash
