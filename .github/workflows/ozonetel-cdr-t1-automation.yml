@@ -2,6 +2,12 @@ name: Ozonetel CDR - T-1 Automation
 run-name: Ozonetel CDR T-1 - ${{ github.event_name }} - ${{ github.run_number }}
 
 on:
+  schedule:
+    # IST = UTC+5:30: 9:00, 9:30 and 10:00 AM IST.
+    # Scheduled starts are best-effort; GitHub Actions may delay them.
+    - cron: "30 3 * * *"
+    - cron: "0 4 * * *"
+    - cron: "30 4 * * *"
   workflow_dispatch:
 
 permissions:
