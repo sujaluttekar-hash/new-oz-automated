@@ -1,0 +1,1 @@
+One-shot reports namespace control test.
