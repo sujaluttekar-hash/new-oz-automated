@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ozontel-cdr-to-sheets
+  group: ozonetel-cdr-refresh
   cancel-in-progress: false
 jobs:
   refresh:
