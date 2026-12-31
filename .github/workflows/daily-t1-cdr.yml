@@ -1,8 +1,23 @@
+# PAUSED 31-Dec-2026: Ozonetel's CDR endpoint is confirmed broken on our side of
+# the fence (see README.md "Currently broken" section + repo root
+# new-oz-automated-outage-dec2026.md project doc for full evidence). The
+# scheduled run was burning ~2 hours of Actions time every day retrying a
+# permanent failure, so the cron trigger below is disabled until Ozonetel
+# confirms the correct host/API key for CDR retrieval. workflow_dispatch is
+# left enabled so this can be re-tested manually at any time.
+#
+# TO RE-ENABLE once Ozonetel confirms the fix:
+#   1. Uncomment the `schedule:` block below.
+#   2. Update OZONETEL_HOST (repo variable) and/or OZONETEL_API_KEY /
+#      OZONETEL_USER_NAME (repo secrets) with what Ozonetel confirms.
+#   3. Bump MAX_ATTEMPTS back up in the retry step below if you want the
+#      original 12-attempt/10-min-interval safety margin for transient errors
+#      (it's been trimmed to 3/2-min since manual test runs don't need 2 hours).
 name: Ozonetel CDR - T-1 Daily
 
 on:
-  schedule:
-    - cron: '30 4 * * *' # 10:00 AM IST
+  # schedule:
+  #   - cron: '30 4 * * *' # 10:00 AM IST — disabled, see note above
   workflow_dispatch:
 
 permissions:
@@ -100,8 +115,14 @@ jobs:
           CDR_TO_DATE: ${{ steps.dates.outputs.yesterday }}
         run: |
           set +e
-          for attempt in $(seq 1 12); do
-            echo "Attempt $attempt/12"
+          # Trimmed from 12 attempts/10-min gaps to 3/2-min: this workflow is
+          # workflow_dispatch-only right now (see pause note at top of file),
+          # so a manual test run shouldn't take up to 2 hours to fail. Restore
+          # MAX_ATTEMPTS=12 / sleep 600 when re-enabling the daily schedule.
+          MAX_ATTEMPTS=3
+          WAIT_SECONDS=120
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            echo "Attempt $attempt/$MAX_ATTEMPTS"
             rm -f ozonetel_cdr.csv
             python -u ozonetel_cdr_pull.py --date "$CDR_FROM_DATE"
             pull_status=$?
@@ -120,7 +141,7 @@ jobs:
             else
               echo "Pull failed (exit $pull_status). Will retry."
             fi
-            if [ "$attempt" -lt 12 ]; then sleep 600; fi
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then sleep "$WAIT_SECONDS"; fi
           done
-          echo "No new rows added after 12 attempts."
+          echo "No new rows added after $MAX_ATTEMPTS attempts."
           exit 1
