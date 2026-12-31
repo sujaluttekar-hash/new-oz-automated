@@ -1,0 +1,98 @@
+name: Temporary Ozonetel auth combo probe
+run-name: Temporary Ozonetel auth combo probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OZONETEL_API_KEY: ${{ secrets.OZONETEL_API_KEY }}
+      OZONETEL_USER_NAME: ${{ secrets.OZONETEL_USER_NAME }}
+    steps:
+      - name: Test untested auth/host combinations
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, re, urllib.request, urllib.error
+          from datetime import datetime, timedelta
+
+          key = os.environ["OZONETEL_API_KEY"].strip()
+          user = os.environ["OZONETEL_USER_NAME"].strip()
+          alt_host = "api.ccaas.ozonetel.com"
+          day = (datetime.utcnow() - timedelta(days=2)).strftime("%Y-%m-%d")
+          cdr_body = json.dumps({
+              "fromDate": f"{day} 00:00:00",
+              "toDate": f"{day} 23:59:59",
+              "userName": user,
+          }).encode()
+
+          def report(label, headers, host=alt_host, method="GET", body=cdr_body):
+              url = f"https://{host}/ca_reports/fetchCDRDetails"
+              req = urllib.request.Request(url, data=body, method=method, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      raw = r.read().decode("utf-8", "replace")
+                      print(f"[{label}] HTTP {r.status} bytes={len(raw)} body_prefix={raw[:200]!r}", flush=True)
+              except urllib.error.HTTPError as e:
+                  raw = e.read(300).decode("utf-8", "replace")
+                  t = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
+                  print(f"[{label}] HTTP {e.code} server={e.headers.get('Server','?')} title={(t.group(1) if t else raw[:120])!r}", flush=True)
+              except Exception as e:
+                  print(f"[{label}] ERROR {type(e).__name__}: {e}", flush=True)
+
+          # Get a token from the ALT host's own token endpoint (not the original host's).
+          token_value = None
+          try:
+              token_req = urllib.request.Request(
+                  f"https://{alt_host}/ca_reports/CAToken/generateToken",
+                  data=json.dumps({"userName": user}).encode(),
+                  method="POST",
+                  headers={"apiKey": key, "Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(token_req, timeout=30) as r:
+                  payload = json.loads(r.read().decode("utf-8", "replace"))
+              token_value = payload.get("token") or payload.get("access_token") if isinstance(payload, dict) else None
+              print(f"[alt-host-token] HTTP {r.status} token_present={bool(token_value)} keys={list(payload.keys()) if isinstance(payload, dict) else type(payload)}", flush=True)
+          except urllib.error.HTTPError as e:
+              print(f"[alt-host-token] HTTP {e.code}", flush=True)
+          except Exception as e:
+              print(f"[alt-host-token] ERROR {type(e).__name__}: {e}", flush=True)
+
+          # Combo 1: apiKey header AND Authorization: Bearer together, using a token
+          # generated from in1-ccaas-api.ozonetel.com (known to work for generation).
+          try:
+              legacy_token_req = urllib.request.Request(
+                  "https://in1-ccaas-api.ozonetel.com/ca_reports/CAToken/generateToken",
+                  data=json.dumps({"userName": user}).encode(),
+                  method="POST",
+                  headers={"apiKey": key, "Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(legacy_token_req, timeout=30) as r:
+                  legacy_token = json.loads(r.read().decode("utf-8", "replace")).get("token")
+          except Exception as e:
+              legacy_token = None
+              print(f"[legacy-token] ERROR {type(e).__name__}: {e}", flush=True)
+
+          if legacy_token:
+              report("combo1-apiKey+Bearer(legacy-token)", {
+                  "apiKey": key,
+                  "Authorization": "Bearer " + legacy_token,
+                  "Content-Type": "application/json",
+                  "userName": user,
+              })
+
+          # Combo 2: use the ALT host's own generated token as the apiKey header value
+          # (instead of Authorization: Bearer), in case alt host expects it that way.
+          if token_value:
+              report("combo2-apiKey=alt-token", {
+                  "apiKey": token_value,
+                  "Content-Type": "application/json",
+                  "userName": user,
+              })
+          PY
